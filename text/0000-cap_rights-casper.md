@@ -6,7 +6,7 @@
 # Summary
 [summary]: #summary
 
-This RFC proposes a Capsicum-inspired capability-based security framework and a Casper-like privilege separation model for Redox OS. The capability model introduces 64-bit fine-grained permission masks bound to file descriptors (FDs), divided into 16 generic bits verified by the kernel and 48 scheme-specific bits delegated to scheme providers via chained `Sqe`/`Cqe` (Submission/Completion Queue Entries). To support sandboxed processes that drop their namespace and CWD FDs, we propose an anonymous-scheme-based Casper architecture featuring a privileged broker daemon and isolated worker services (such as `fileargs`), enabling transactional and bulk resource delegation without requiring global namespace access.
+This RFC proposes a Capsicum-inspired capability-based security framework and a Casper-like privilege separation model for Redox OS. The capability model introduces 64-bit fine-grained permission masks bound to file descriptors (FDs), divided into 16 generic bits verified by the kernel and 48 scheme-specific bits delegated to scheme providers via extended `schemev3` `Sqe/Cqe` (Submission/Completion Queue Entries). To support sandboxed processes that drop their namespace and CWD FDs, we propose an anonymous-scheme-based Casper architecture featuring a privileged broker daemon and isolated worker services (such as `fileargs`), enabling transactional and bulk resource delegation without requiring global namespace access.
 
 # Motivation
 [motivation]: #motivation
@@ -17,7 +17,7 @@ The `contain` utility uses this mechanism by creating a dedicated namespace with
 
 FreeBSD addresses this architecture using Capsicum and the Casper daemon. Porting this security paradigm natively to Redox OS requires:
 1. Granular capability restriction: Restricting standard descriptor rights (read, write, mmap, etc.) and domain-specific calls (such as filesystem link/unlink operations or custom scheme calls).
-2. Efficient capability transfer: Seamlessly passing rights without breaking `schemev2` backward compatibility.
+2. Efficient capability transfer: Seamlessly passing rights and descriptor metadata in a single round-trip via an extended `schemev3` packet format.
 3. Privilege separation service (Casper): Providing a broker-worker IPC architecture that leverages Redox's scheme-based design, anonymous schemes, and native FD passing mechanisms, avoiding the complexity of Unix-domain socket passing (`SCM_RIGHTS`).
 
 # Detailed design
@@ -46,49 +46,56 @@ FreeBSD addresses this architecture using Capsicum and the Casper daemon. Portin
 - `CAP_LOOKUP`
 - `CAP_FCNTL`
 - `CAP_EVENT`
-- `CAP_SYS_CALL` (Redox-specific: permission to issue `SYS_CALL`)
-- `CAP_NAMED_DUP` (Redox-specific: permission to execute duplicate operations with non-empty buffers)
+- `CAP_FD_READ`  (Redox-specific: permission to issue or receive fds using syscalls such as `SYS_DUP_INTO` or `SYS_CALL` etc.)
+- `CAP_FD_WRITE` (Redox-specific: permission to send fds using syscalls such as `SYS_CALL`)
 
 The kernel directly validates generic rights during corresponding system call dispatches.
 
 ### Scheme-Specific Rights (48 bits) and Capability Type
 The upper 48 bits are reserved for scheme-defined semantics, such as `std_fs_call` operations (renaming, unlinking) or socket/device-specific commands.
 
-Because the interpretation of these 48 bits depends on the underlying resource, each descriptor is also associated with a FD Type (e.g., file, process, net). This allows userland runtime libraries (`relibc`) to apply the correct bitmask when performing operations like `cap_rights_limit()`.
+Because the interpretation of these 48 bits depends on the underlying resource, each descriptor is also associated with an FD Type (e.g., file, process, net). This allows userland runtime libraries (`relibc`) to apply the correct bitmask when performing operations like `cap_rights_limit()`.
 
-### Enforcement Flow via Sqe/Cqe Chaining
-To remain compatible with `schemev2` without modifying the core memory layout of `Sqe` and `Cqe` packets, we utilize chaining flags:
+### Enforcement Flow via `schemev3` Extended Packets
+`schemev3` expands the core packet layouts to carry capability rights and descriptor metadata directly in dedicated fields:
 
 ```rust
-// Flag indicating an adjacent Sqe/Cqe contains extended capability metadata
-bitflags! {
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct SqeFlags: u8 {
-        // ...
-        // If this flag is set, the next SQE serves as extra information for this SQE.
-        const NEXT_EXTRA = 1 << 2;
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sqe {
+    pub opcode: u8,
+    pub sqe_flags: SqeFlags,
+    pub _rsvd: u16, // TODO: priority
+    pub tag: u32,
+    pub caller: u64,
+    pub caller_ctx: u64,
+    pub args: [u64; 9],
+    pub _rsvd2: [u64; 4],
 }
-bitflags! {
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub struct CqeFlags: u8 {
 
-        // If this flag is set, the next CQE serves as extra information for this CQE.
-        const NEXT_EXTRA = 1 << 7;
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cqe {
+    pub flags: u8, // bits 2:0 are CqeOpcode
+    pub extra_raw: [u8; 3],
+    pub tag: u32,
+    pub result: u64,
+    pub meta: [u64; 2],
 }
 ```
 
-1. Kernel to Scheme (`Sqe` Chaining): When an application invokes `SYS_CALL`, the kernel verifies `CAP_SYS_CALL`. It then formats the primary `Sqe` with `SqeFlags::NEXT_EXTRA` and places the full 64-bit mask in a subsequent chained `Sqe`. The scheme retrieves this entry and enforces its local capability policy.
-2. Scheme to Kernel (`Cqe` Chaining): When a scheme returns a new resource reference or modifies rights upon `openat/dup`, it sets `CqeFlags::NEXT_EXTRA`. The adjacent `Cqe` carries the truncated capability rights and the fd type to the kernel. If the response is a scheme-local resource it is limited with the dir fd's full capabilities; otherwise, it is limited with the dir fd's generic capabilities.
+1. Kernel to Scheme: When an application sends a syscall request (such as `OpenAt`, `Call`, `StdFsCall`, `Sendfd`, or `Recvfd`), the kernel verifies generic capabilities and stores the `CapRights` directly into the expanded `Sqe::args` array (e.g., `args[5]` for `OpenAt`, `args[6]` and `args[8]` for `Call/StdFsCall`, and `args[6]` for `Sendfd/Recvfd`). The caller context's UID/GID is moved to `Sqe::caller_ctx`.
+2. Scheme to Kernel: When a scheme returns a new resource reference (`RespondRegular` or `RespondWithFd` upon `OpenAt/Dup`), it writes the capability rights into `Cqe::meta[0]` and the `FdType` into `Cqe::meta[1]`:
+    - Scheme-Local Resource (`RespondRegular`): The kernel creates the local handle with the CapRights (`meta[0]`) and `FdType` (`meta[1]`) specified by the scheme.
+    - External Resource (`RespondWithFd`): For `OpenAt`, the kernel validates `meta[1]` against the target descriptor's actual `FdType` (or `FdType::ANY`) and intersects the original rights with `meta[0]`. For `Dup`, the kernel preserves the target's scheme-specific bits while masking its generic rights with `meta[0]`.
 
-### Setting and Getting Capability rights by syscall
-`fcntl` with setting and getting capability rights commands allows a process to limit FD rights.
-It takes a pointer to capability rights:
+### Setting and Getting Capability Rights by Syscall
+`fcntl` with `F_SETCAP` and `F_GETCAP` allows a process to inspect and restrict descriptor capability rights without requiring `CAP_FCNTL`. Both commands pass a pointer to a capability rights structure pairing the descriptor's `FdType` with its `CapRights`:
 ```rust
 fcntl(fd, F_SETCAP, *const cap_rights);
 fcntl(fd, F_GETCAP, *mut cap_rights);
 ```
+
 
 ---
 
@@ -97,31 +104,32 @@ fcntl(fd, F_GETCAP, *mut cap_rights);
 The Casper framework is composed of three actors:
 
 ```
-[Client Process]
+[Client Process] (Before capmode: holds namespace_fd & cwd_fd in relibc)
    │
-   │ 1. Spawns Casper Broker, acquires casper_fd via initial pipe
-   │ 2. openat(casper_fd, "fileargs")
+   │ 1. Spawns Casper Broker (inherits namespace_fd & cwd_fd), acquires casper_fd via initial pipe
+   │ 2. openat(casper_fd, "fileargs") -> receives worker_fd
    v
 [Casper Broker] (Privileged Namespace Daemon)
    │
-   │ 3. Spawns Worker with base dirfd inherited
+   │ 3. Extracts namespace_fd from its own relibc into a private variable
+   │ 4. Opens base dir_fd(s) explicitly via openat(namespace_fd, ...)
+   │ 5. Spawns Worker with pre-opened scheme root FD(s) (and cwd_fd if needed)
    v
-[Worker (e.g., fileargs)] (Sandboxed Worker) <--- 4. Direct IPC via worker_fd
+[Worker (e.g., fileargs)] (Sandboxed Worker) <--- 6. Direct IPC via worker_fd
    │
-   ├ 5. Receives limits & closes its own namespace fd
-   └ 6. Validates path, openat(dirfd), truncates capabilities, returns FDs
-
+   ├ 7. Receives & locks policy
+   └ 8. Validates path, openat(dirfd), truncates capabilities, returns FDs
 ```
 
 ### Components and Responsibilities
 
-- Client: The application to be secured. It connects to the Casper Broker, receives service channels, sets policies, and drops its `namespace fd` and `CWD fd`.
-- Casper Broker: A privileged daemon maintaining full namespace access (`namespace fd`). It operates as an anonymous scheme (not registered to namespaces). It spawns isolated workers on demand and passes direct communication channels back to the client.
+- Client: The application to be secured. Before entering capability mode, it spawns the Casper Broker, receives service channels (`worker_fd`), sets and locks service policies, and enters capability mode.
+- Casper Broker: A privileged daemon maintaining full namespace access (`namespace_fd`). It takes `namespace_fd` out of its own `relibc` runtime state so it is never automatically inherited by child processes. On each service request, it explicitly uses `namespace_fd` to open the required base `dir_fd`(s) and spawns an isolated Worker passing only those handles.
 - Worker Process (e.g., `fileargs`): An isolated instance of an anonymous scheme spawned by the Broker:
-    - Receives a pre-opened base `dirfd` from the Broker.
-    - Receives the client's whitelist (allowed paths, flag masks).
-    - Handles client requests by resolving paths strictly relative to `dirfd`.
-
+  - Holds only the base `dir_fd`(s) provided by the Broker (plus inherited `cwd_fd` if needed).
+  - Receives and locks the client's whitelist (allowed paths, flag masks).
+  - Handles client requests by resolving paths relative to `dir_fd` / `cwd_fd`.
+  - Truncates capability rights and returns the FDs or payloads.
 
 
 ---
@@ -130,11 +138,10 @@ The Casper framework is composed of three actors:
 
 ### Step 1: Bootstrapping and Sandboxing
 
-1. Connection: The Client creates a pipe, spawns the Casper Broker, and receives `casper_fd` over the pipe.
-2. Worker Creation: The Client issues `openat(casper_fd, "fileargs")`. The Broker prepares a base `dirfd`, spawns the `fileargs` worker, passes the `dirfd` to it, and yields the worker's scheme handle (`worker_fd`) to the Client.
+1. Broker Startup & Connection: The Client creates a pipe, spawns the Casper Broker, and receives `casper_fd` over the pipe. Upon startup, the Casper Broker extracts `namespace_fd` from its own `relibc` so child processes will not inherit it.
+2. Worker Creation: The Client issues `openat(casper_fd, "fileargs")`. The Broker prepares base `dir_fd`(s), spawns the `fileargs` worker passing those FDs, and yields the worker's scheme handle (`worker_fd`) to the Client.
 3. Policy Locking: The Client transmits its whitelist policies (allowed filenames, access flags) to the Worker.
-4. Worker Self-Isolation: The Worker closes `namespace_fd`. The worker can no longer spawn processes.
-5. Client Self-Isolation: Upon receiving policy confirmation from the Worker, the Client closes namespace fd and CWD fd. The Client is now fully sandboxed.
+4. Client Self-Isolation: Upon receiving policy confirmation from the Worker, the Client enters capability mode. The Client is now fully sandboxed.
 
 ### Step 2: Resource Acquisition
 
@@ -142,23 +149,26 @@ The Casper framework is composed of three actors:
 
 1. The Client invokes `openat(worker_fd, "test.txt", O_RDONLY)`.
 2. The Worker verifies the path against its whitelist and asserts that the flags conform to the policy.
-3. The Worker executes `openat(dirfd, "test.txt", O_RDONLY)`.
+3. The Worker executes `openat(dir_fd, "test.txt", O_RDONLY)`.
 4. The Worker truncates the 64-bit capabilities and returns the FD.
 
 #### Bulk Resource Acquisition via `dup`
-`dup`ing `worker_fd` with paths and access flags creates an isolated session within the Worker scheme.
-The Client calls bulk fd receive on that fd. The Worker scheme prepares all fds and capability rights, then returns them.
+
+1. The Client calls `dup(worker_fd, batch_payload)` containing a list of paths and access flags, creating an isolated session FD within the Worker scheme.
+2. The Worker validates all requested paths and flags and stores the pending request list without opening the files yet.
+3. When the Client calls bulk FD receive on the session FD, the Worker lazily opens each file, truncates its capability rights, and transfers the FDs to the Client.
 
 ### Step 3: Teardown
 
 When the Client closes `worker_fd`, the Worker scheme event loop receives a close event. The Worker exits.
 
-
 # Drawbacks
 
-* Sqe/Cqe Complexity: Chaining submission and completion queue entries increases the state management logic in scheme event loops and kernel dispatchers.
+- Increased Packet Size: Transitioning to `schemev3` increases the packet sizes of `Sqe` and `Cqe`.
 
 # Alternatives
+
+- Packet Chaining in `schemev2` by adding `NEXT_EXTRA`: We initially considered keeping the `schemev2` memory layout and passing capability metadata in subsequent `Sqe/Cqe` entries using a new `NEXT_EXTRA` chaining flag. However, we adopted the extended `schemev3` packet format instead to avoid state management complexity.
 
 # Unresolved questions
 
